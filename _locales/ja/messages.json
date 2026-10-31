@@ -257,6 +257,10 @@
     "message": "Magic Threads — スレッドを表示 / 更新",
     "description": "Tooltip for message display action button in resting mode"
   },
+  "messageDisplayActionLabel": {
+    "message": "スレッド",
+    "description": "Short label for message display action button in resting mode"
+  },
   "messageDisplayActionStagingTooltip": {
     "message": "スレッド関連付けモードが有効: リンク先のスレッドを選択するか、クリックしてキャンセル",
     "description": "Tooltip for message display action button in staging mode"

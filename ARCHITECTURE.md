@@ -46,6 +46,7 @@ Point d'entrée de l'extension. Responsabilités :
 - **Navigation** : gère les clics sur les messages du fil (intra-onglet ou nouvel onglet)
 - **Détection du contexte** : distingue la vue 3-pane des onglets message
 - **Workflow de liaison manuelle (Staging)** : gère le menu contextuel `browser.menus` (`message_list`), conserve l'état de pré-liaison (`pendingStagingState`), maintient le panneau ouvert sur les messages cibles orphelins, et écoute les événements d'action (`onConfirmManualLink`, `onCancelManualLink`, `onDetachManualLink`)
+- **Gestionnaire du bouton de barre d'outils (`messageDisplayAction`) (v2.10.3)** : Découplage strict entre `default_label` (`Fil` / `Thread`, libellé compact d'un seul mot évitant tout saut de ligne sur la barre d'outils du message) et `default_title` (info-bulle au survol `Magic Threads — Afficher / rafraîchir le fil`). Synchronisation dynamique via `updateActionState` avec mise à jour du badge/titre en mode staging et repli défensif sur `browser.messageDisplayAction.setLabel()`.
 
 #### `background/manualLinksManager.js` (v2.8.0 - v2.10.1)
 

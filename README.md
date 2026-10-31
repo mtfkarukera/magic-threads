@@ -78,7 +78,7 @@ Accéder aux options via **Modules complémentaires** → **Magic Threads** → 
 Pour associer des messages orphelins ou réunifier des discussions :
 1. **Liaison en 2 étapes (Staging)** :
    - Faites un clic droit sur un ou plusieurs messages dans la liste Thunderbird → **Rattacher à un fil de discussion...** (ou **Rattacher cette sélection (N messages)...**).
-   - Le bouton Magic Threads dans la barre d'action du message s'allume avec un **badge ambre `🔗`** (ou le décompte des messages) pour signaler que le mode sélection est actif. Vous pouvez annuler le mode à tout moment en cliquant directement sur ce bouton.
+   - Le bouton **Fil** (Magic Threads) dans la barre d'action du message s'allume avec un **badge ambre `🔗`** (ou le décompte des messages) pour signaler que le mode sélection est actif. Vous pouvez annuler le mode à tout moment en cliquant directement sur ce bouton.
    - Sélectionnez la conversation cible et validez dans la bannière interactive avec la portée souhaitée (**Fil complet** ou **Message unique**).
 2. **Fusion directe en multi-sélection** :
    - Sélectionnez plusieurs messages ($N \ge 2$) dans la liste avec `Maj` ou `Cmd/Ctrl` → Clic droit → **🔗 Fusionner les messages sélectionnés (N)**.

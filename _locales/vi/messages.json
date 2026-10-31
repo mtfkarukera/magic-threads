@@ -257,6 +257,10 @@
     "message": "Magic Threads — Hiển thị / làm mới luồng thư",
     "description": "Tooltip for message display action button in resting mode"
   },
+  "messageDisplayActionLabel": {
+    "message": "Luồng",
+    "description": "Short label for message display action button in resting mode"
+  },
   "messageDisplayActionStagingTooltip": {
     "message": "Chế độ liên kết luồng đang hoạt động: hãy chọn một luồng đích hoặc nhấp để hủy",
     "description": "Tooltip for message display action button in staging mode"

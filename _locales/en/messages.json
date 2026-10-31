@@ -257,6 +257,10 @@
     "message": "Magic Threads — Show / refresh thread",
     "description": "Tooltip for message display action button in resting mode"
   },
+  "messageDisplayActionLabel": {
+    "message": "Thread",
+    "description": "Short label for message display action button in resting mode"
+  },
   "messageDisplayActionStagingTooltip": {
     "message": "Thread linking mode active: select a target thread or click to cancel",
     "description": "Tooltip for message display action button in staging mode"

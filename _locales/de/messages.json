@@ -257,6 +257,10 @@
     "message": "Magic Threads — Thema anzeigen / aktualisieren",
     "description": "Tooltip for message display action button in resting mode"
   },
+  "messageDisplayActionLabel": {
+    "message": "Thema",
+    "description": "Short label for message display action button in resting mode"
+  },
   "messageDisplayActionStagingTooltip": {
     "message": "Themenverknüpfungsmodus aktiv: Zielthema auswählen oder zum Abbrechen klicken",
     "description": "Tooltip for message display action button in staging mode"

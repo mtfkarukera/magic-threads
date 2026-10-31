@@ -24,6 +24,10 @@ async function updateActionState(isStaging, count = 1) {
       await browser.messageDisplayAction.setBadgeText({ text: "" });
       let defaultTitle = browser.i18n.getMessage("messageDisplayActionTitle") || "Magic Threads";
       await browser.messageDisplayAction.setTitle({ title: defaultTitle });
+      if (typeof browser.messageDisplayAction.setLabel === "function") {
+        let defaultLabel = browser.i18n.getMessage("messageDisplayActionLabel") || "Fil";
+        await browser.messageDisplayAction.setLabel({ label: defaultLabel });
+      }
     }
   } catch (e) {
     // Les onglets autonomes ou fenêtres spécifiques peuvent lever si non supporté

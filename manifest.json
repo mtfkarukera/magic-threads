@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "__MSG_extensionName__",
-  "version": "2.10.2",
+  "version": "2.10.3",
   "description": "__MSG_extensionDescription__",
   "default_locale": "fr",
   "author": "MTF Karukera",
@@ -18,7 +18,8 @@
       "16": "icons/icon-16.png",
       "32": "icons/icon-32.png"
     },
-    "default_title": "__MSG_messageDisplayActionTitle__"
+    "default_title": "__MSG_messageDisplayActionTitle__",
+    "default_label": "__MSG_messageDisplayActionLabel__"
   },
   "background": {
     "scripts": ["background/background.js"],

@@ -257,6 +257,10 @@
     "message": "Magic Threads — Mostrar / atualizar tópico",
     "description": "Tooltip for message display action button in resting mode"
   },
+  "messageDisplayActionLabel": {
+    "message": "Tópico",
+    "description": "Short label for message display action button in resting mode"
+  },
   "messageDisplayActionStagingTooltip": {
     "message": "Modo de associação de tópicos ativo: selecione um tópico de destino ou clique para cancelar",
     "description": "Tooltip for message display action button in staging mode"

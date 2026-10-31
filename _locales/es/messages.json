@@ -257,6 +257,10 @@
     "message": "Magic Threads — Mostrar / actualizar hilo",
     "description": "Tooltip for message display action button in resting mode"
   },
+  "messageDisplayActionLabel": {
+    "message": "Hilo",
+    "description": "Short label for message display action button in resting mode"
+  },
   "messageDisplayActionStagingTooltip": {
     "message": "Modo de vinculación de hilos activo: seleccione un hilo de destino o haga clic para cancelar",
     "description": "Tooltip for message display action button in staging mode"

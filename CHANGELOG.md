@@ -5,6 +5,15 @@ Toutes les modifications notables de Magic Threads sont documentées dans ce fic
 Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/),
 et ce projet adhère au [Versionnage Sémantique](https://semver.org/lang/fr/).
 
+## [2.10.3] - 2026-10-27
+
+### Modifié
+- **Compactage du Bouton d'Action & Découplage Info-Bulle ([manifest.json](file:///Users/mtfkarukera/Scripts/magic-threads-b/manifest.json), [background.js](file:///Users/mtfkarukera/Scripts/magic-threads-b/background/background.js), [_locales/](file:///Users/mtfkarukera/Scripts/magic-threads-b/_locales/))** :
+  - **Découplage `default_label` et `default_title`** : déclaration explicite de `default_label` dans `manifest.json` et synchronisation dynamique via `browser.messageDisplayAction.setLabel()` dans `updateActionState`, éliminant le repli automatique de Thunderbird qui affichait l'info-bulle complète sur le bouton.
+  - **Libellé Ultra-Court & Élimination du Saut de Ligne** : passage du texte affiché de 42 caractères (`Magic Threads — Afficher / rafraîchir le fil`) à un libellé concis d'un seul mot (`Fil` en français, `Thread` en anglais, etc.), réduisant l'encombrement du bouton de ~300 px à ~55 px et prévenant le basculement des boutons d'actions sur une seconde ligne.
+  - **Préservation Intégrale de l'Info-Bulle** : conservation du descriptif complet (`Magic Threads — Afficher / rafraîchir le fil`) au survol de la souris via `default_title` et `setTitle()`.
+  - **Support Multilingue Homogène** : ajout de la clé `messageDisplayActionLabel` dans les 7 catalogues de langues (`fr`, `en`, `de`, `es`, `ja`, `pt`, `vi`).
+
 ## [2.10.2] - 2026-10-16
 
 ### Corrigé

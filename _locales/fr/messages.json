@@ -257,6 +257,10 @@
     "message": "Magic Threads — Afficher / rafraîchir le fil",
     "description": "Tooltip for message display action button in resting mode"
   },
+  "messageDisplayActionLabel": {
+    "message": "Fil",
+    "description": "Short label for message display action button in resting mode"
+  },
   "messageDisplayActionStagingTooltip": {
     "message": "Mode liaison actif : sélectionnez un fil cible ou cliquez pour annuler",
     "description": "Tooltip for message display action button in staging mode"
