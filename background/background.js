@@ -168,6 +168,7 @@ function getLabels(count) {
 // requête plus récente (ou un masquage) concernant le même onglet.
 const tabRequestIds = new Map();
 const tabLastMessageId = new Map();
+const tabNavigationIds = new Map();
 // Minuteries de temporisation (debounce) par onglet pour filtrer les défilements clavier rapides
 const tabSelectionDebounceTimers = new Map();
 const SELECTION_DEBOUNCE_DELAY_MS = 120;
@@ -187,6 +188,7 @@ function invalidateRequests(tabId) {
 browser.tabs.onRemoved.addListener((tabId) => {
   tabRequestIds.delete(tabId);
   tabLastMessageId.delete(tabId);
+  tabNavigationIds.delete(tabId);
   const debounceTimer = tabSelectionDebounceTimers.get(tabId);
   if (debounceTimer) {
     clearTimeout(debounceTimer);
@@ -735,30 +737,6 @@ browser.magicThreadsWindow.onDetachManualLink.addListener(async (manualLinkId, m
   }
 });
 
-// Sélectionne un message avec tolérance adaptée (immédiate si même dossier, retry différé si changement de dossier)
-async function setSelectedMessagesWithRetry(tabId, messageId, isFolderChange = false) {
-  // Dans le même dossier, la vue est stable : une seule tentative immédiate.
-  // Lors d'un changement de dossier : 2 tentatives espacées de 150 ms pour laisser Thunderbird ouvrir la base sans surcharger l'indexation.
-  const maxAttempts = isFolderChange ? 2 : 1;
-  const retryDelayMs = 150;
-
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    try {
-      await browser.mailTabs.setSelectedMessages(tabId, [messageId]);
-      let selection = await browser.mailTabs.getSelectedMessages(tabId).catch(() => null);
-      if (selection && selection.messages && selection.messages.some(m => m.id === messageId)) {
-        return true;
-      }
-    } catch (e) {
-      // Ignorer l'erreur transitoire lors du chargement de la base du dossier
-    }
-    if (attempt < maxAttempts - 1) {
-      await new Promise(resolve => setTimeout(resolve, retryDelayMs));
-    }
-  }
-  return false;
-}
-
 // ---- Navigation vers un message ----
 async function handleOpenMessage(messageId, mode) {
   if (mode === "newTab") {
@@ -796,46 +774,45 @@ async function handleOpenMessage(messageId, mode) {
     throw new Error("Target message not found.");
   }
 
+  // Jeton anti-race par onglet pour ignorer les clics supplantés pendant une attente asynchrone
+  const navId = (tabNavigationIds.get(mailTab.id) || 0) + 1;
+  tabNavigationIds.set(mailTab.id, navId);
+
   // Détection d'un message envoyé de moins de 5 minutes
   const FIVE_MINUTES_MS = 5 * 60 * 1000;
   let msgDate = new Date(targetMsg.date).getTime();
   let age = Date.now() - msgDate;
-  let isRecentSent = targetMsg.folder && 
-                     targetMsg.folder.type === "sent" && 
+  let isRecentSent = targetMsg.folder &&
+                     targetMsg.folder.type === "sent" &&
                      age >= 0 && age < FIVE_MINUTES_MS;
 
   // Pause de sécurité pour laisser l'écriture locale de l'index se terminer si le message est récent
   if (isRecentSent) {
     await new Promise(resolve => setTimeout(resolve, 250));
+    if (tabNavigationIds.get(mailTab.id) !== navId) {
+      return;
+    }
   }
 
-  let isFolderChange = !!(
-    mailTab.displayedFolder &&
-    targetMsg.folder &&
-    (mailTab.displayedFolder.accountId !== targetMsg.folder.accountId ||
-     mailTab.displayedFolder.path !== targetMsg.folder.path)
-  );
+  // Orchestration atomique dans le 3-pane avec synchronisation inter-dossiers et watchdog about:message
+  let navResult = await browser.magicThreadsWindow
+    .navigateToMessage(mailTab.id, messageId)
+    .catch(() => ({ ok: false, usedDirectDisplay: false, aborted: false }));
 
-  // Sélection avec tolérance différenciée.
-  // Note : browser.mailTabs.setSelectedMessages gère nativement le changement de dossier de façon atomique
-  // avec réinitialisation de la sélection précédente (clearPreviousSelection = true).
-  // Ne pas appeler manuellement mailTabs.update({ displayedFolder }) avant pour éviter les collisions avec updateFolder IMAP.
-  let selected = await setSelectedMessagesWithRetry(mailTab.id, messageId, isFolderChange);
-  if (selected) {
+  if (tabNavigationIds.get(mailTab.id) !== navId || navResult?.aborted) {
+    return;
+  }
+
+  if (navResult?.ok) {
     // Invalider le cache pour forcer un recalcul frais du fil et la découverte des liaisons
     tabLastMessageId.delete(mailTab.id);
-  } else {
-    // Le message n'a pas pu être sélectionné dans la liste (ex: masqué par un filtre rapide actif)
-    // Fallback d'affichage direct dans le visualiseur sans toucher au filtre
-    let directOk = await browser.magicThreadsWindow.displayMessageDirectly(mailTab.id, messageId).catch(() => false);
-    if (directOk) {
-      // Invalider le cache de sélection d'onglet pour forcer la mise à jour de la bannière
-      tabLastMessageId.delete(mailTab.id);
+    if (navResult.usedDirectDisplay) {
+      // Message affiché hors vue (filtre rapide actif) : rafraîchir le panneau immédiatement
       await showThreadForMessage(mailTab, targetMsg);
-    } else {
-      // Fallback de dernier recours si l'affichage direct échoue
-      await browser.messageDisplay.open({ messageId, active: true });
     }
+  } else {
+    // Fallback de dernier recours si l'orchestration 3-pane échoue complètement
+    await browser.messageDisplay.open({ messageId, active: true });
   }
 }
 

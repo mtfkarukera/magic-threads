@@ -3,8 +3,8 @@
     "magic-threads@mtfkarukera.net": {
       "updates": [
         {
-          "version": "2.10.3",
-          "update_link": "https://github.com/mtfkarukera/magic-threads/releases/download/v2.10.3/magic-threads-2.10.3.xpi",
+          "version": "2.10.4",
+          "update_link": "https://github.com/mtfkarukera/magic-threads/releases/download/v2.10.4/magic-threads-2.10.4.xpi",
           "applications": {
             "gecko": {
               "strict_min_version": "128.0"

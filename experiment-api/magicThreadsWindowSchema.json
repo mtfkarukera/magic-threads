@@ -203,6 +203,24 @@
             "description": "ID WebExtension du message à afficher."
           }
         ]
+      },
+      {
+        "name": "navigateToMessage",
+        "type": "function",
+        "async": true,
+        "description": "Sélectionne et affiche un message dans l'onglet cible (3-pane ou onglet message) avec synchronisation inter-dossiers et vérification d'intégrité d'about:message.",
+        "parameters": [
+          {
+            "name": "tabId",
+            "type": "integer",
+            "description": "ID de l'onglet cible."
+          },
+          {
+            "name": "messageId",
+            "type": "integer",
+            "description": "ID WebExtension du message à afficher."
+          }
+        ]
       }
     ],
     "events": [

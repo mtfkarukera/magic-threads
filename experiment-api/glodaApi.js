@@ -2,10 +2,16 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-ChromeUtils.defineESModuleGetters(this, {
-  Gloda: "resource:///modules/gloda/GlodaPublic.sys.mjs",
-  GlodaConstants: "resource:///modules/gloda/GlodaConstants.sys.mjs",
-});
+/* exported convGloda */
+var convGloda = (() => {
+  "use strict";
+
+  // Isolation stricte : tous les scripts experiment_apis partagent le même global Gecko
+  const lazy = {};
+  ChromeUtils.defineESModuleGetters(lazy, {
+    Gloda: "resource:///modules/gloda/GlodaPublic.sys.mjs",
+    GlodaConstants: "resource:///modules/gloda/GlodaConstants.sys.mjs",
+  });
 
 const { setTimeout, clearTimeout } = ChromeUtils.importESModule(
   "resource://gre/modules/Timer.sys.mjs"
@@ -113,15 +119,14 @@ function checkGlodaAvailability() {
   // Le getter paresseux déclenche le chargement réel du module : une version
   // de Thunderbird sans Gloda (retrait annoncé, profil cassé…) lèverait ici.
   try {
-    return !!Gloda;
+    return !!lazy.Gloda;
   } catch (e) {
     console.warn("Magic Threads: Gloda module unavailable:", e);
     return false;
   }
 }
 
-/* exported convGloda */
-var convGloda = class extends ExtensionCommon.ExtensionAPI {
+class ConvGlodaAPI extends ExtensionCommon.ExtensionAPI {
   onShutdown(_isAppShutdown) {
     for (let timerId of activeGlodaTimeouts) {
       clearTimeout(timerId);
@@ -431,8 +436,8 @@ function queryGlodaByHeaderMessageId(ids) {
       resolve([]);
     }, kGlodaTimeoutMs);
     try {
-      const nounMessage = (typeof GlodaConstants !== "undefined" && GlodaConstants?.NOUN_MESSAGE) || Gloda.NOUN_MESSAGE || 102;
-      let query = Gloda.newQuery(nounMessage);
+      const nounMessage = lazy.GlodaConstants?.NOUN_MESSAGE || lazy.Gloda.NOUN_MESSAGE || 102;
+      let query = lazy.Gloda.newQuery(nounMessage);
 
       // Préparation des variantes d'identifiants (brut, nettoyé, encadré RFC 822)
       let candidateIds = new Set();
@@ -476,7 +481,7 @@ function getGlodaMessages(msgHdrs) {
       resolve([]);
     }, kGlodaTimeoutMs);
     try {
-      Gloda.getMessageCollectionForHeaders(
+      lazy.Gloda.getMessageCollectionForHeaders(
         msgHdrs,
         {
           onItemsAdded() {},
@@ -581,3 +586,6 @@ function translateStandardMessage(context, msgHdr) {
     tags: message.tags || []
   };
 }
+
+return ConvGlodaAPI;
+})();

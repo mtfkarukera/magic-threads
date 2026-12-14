@@ -240,25 +240,24 @@ Quand l'utilisateur clique sur un message dans le panneau, `handleOpenMessage`
 suit l'un de **trois chemins** selon le contexte et le mode de navigation :
 
 1. **Onglet message** (`activeTab` non `mailTab`) : navigation dans le même
-   onglet via `magicThreadsWindow.navigateMessageTab` (Experiment API) ; repli
-   sur `browser.messageDisplay.open()` en nouvel onglet si l'appel échoue.
+   onglet via `magicThreadsWindow.navigateMessageTab` (déléguée à `navigateInTab`
+   avec moniteur d'intégrité `monitorMessageDisplay`) ; repli sur
+   `browser.messageDisplay.open()` en nouvel onglet si l'appel échoue.
 2. **Vue 3-pane, mode « nouvel onglet »** : `browser.messageDisplay.open()`
    ouvre le message dans un nouvel onglet.
-3. **Vue 3-pane, mode « onglet courant »** : `browser.mailTabs.setSelectedMessages`
-   gère de façon atomique le changement de dossier éventuel (`clearPreviousSelection = true` / `forgetSavedSelection`)
-   et la sélection du message ciblé (repli sur `magicThreadsWindow.displayMessageDirectly()`
-   puis `messageDisplay.open()` si le message est masqué par un filtre rapide actif).
+3. **Vue 3-pane, mode « onglet courant »** : `magicThreadsWindow.navigateToMessage`
+   orchestre atomiquement la bascule de dossier éventuelle, la sélection dans
+   `threadTree` (ou l'affichage direct sans altérer un filtre rapide actif) et la
+   vérification d'intégrité d'`about:message` (repli ultime sur `messageDisplay.open()`).
 
 ### Résilience de la sélection & Intégrité du volet de message
 
-La sélection programmée de messages (en particulier après un envoi récent ou lors d'un basculement inter-dossiers volumineux en IMAP) fait face aux limites asynchrones de l'indexation de Thunderbird et de l'écriture des fichiers de dossier.
+La sélection programmée de messages (en particulier après un envoi récent ou lors d'un basculement inter-dossiers volumineux en IMAP) fait face aux limites asynchrones de l'indexation de Thunderbird, du chargement asynchrone d'`about:blank` après `clearAll()` et des collisions avec `updateFolder()`.
 
-1. **Délai de sécurité des messages récents** : Si l'e-mail a été envoyé depuis moins de 5 minutes, une temporisation fixe de 250 ms est systématiquement appliquée. Cela évite d'ouvrir le dossier et de forcer la sélection alors que le fichier physique de dossier/index est verrouillé ou en cours d'écriture locale.
-2. **Boucle de validation de sélection différenciée (Adaptive Retry Loop)** : La fonction `setSelectedMessagesWithRetry` adapte sa stratégie selon le contexte de navigation :
-   - **Même dossier (`isFolderChange === false`)** : Déterminé par comparaison stricte des attributs d'identité `{ accountId, path }` des dossiers. Une seule tentative immédiate (0 ms d'attente). Si le message est masqué par un filtre rapide actif, l'échec est constaté instantanément, déclenchant le fallback d'affichage direct sans délai perceptible (~200 ms au total).
-   - **Changement de dossier (`isFolderChange === true`)** : 2 tentatives espacées de 150 ms pour laisser à Thunderbird le temps de charger la base du dossier sans collision avec `updateFolder` sur les dossiers distants.
-3. **Priorité au pipeline natif Thunderbird (`threadTree`)** : Dans `displayMessageInTab`, si le message est présent dans la vue active (`gViewWrapper` / `gDBView`), la sélection s'effectue directement sur l'arbre natif (`threadTree.selectedIndex = viewIndex` + `threadTree.scrollToIndex`), exploitant le pipeline natif `_onSelect()` de Thunderbird.
-4. **Préservation stricte de `gViewWrapper` & Filet de sécurité des en-têtes** : Si le message est affiché directement (ex: masqué par un filtre rapide), `contentWin.gViewWrapper` est impérativement transmis à `about:message` pour éviter la réinitialisation du contexte d'en-têtes (`ClearCurrentHeaders()`), et `ensureHeaderPaneVisible` vérifie à l'événement `MsgLoaded` que le conteneur `#msgHeaderView` est bien visible (`collapsed = false` / `ShowMessageHeaderPane()`).
+1. **Délai de sécurité des messages récents & Jeton anti-race** : Si l'e-mail a été envoyé depuis moins de 5 minutes, une temporisation fixe de 250 ms est systématiquement appliquée pour laisser l'écriture locale de l'index se terminer. Les clics rapides successifs sont arbitrés par jeton de navigation par onglet (`tabNavigationIds` / `tabNavigationTokens`) afin d'annuler immédiatement toute opération supplantée.
+2. **Synchronisation inter-dossiers (`switchToFolderAndSettle`)** : En vue 3-pane, si le message réside dans un autre dossier, l'API efface la sélection mémorisée (`forgetSavedSelection` avec repli `forgetSelection` pour TB 128 ESR), bascule le dossier via `folderTree.updateSelection()`, attend `folderURIChanged`, puis laisse une fenêtre de stabilisation (`35 ms` pour le commit `about:blank` si le dossier est déjà prêt, sinon jusqu'à `450 ms` sur `allMessagesLoaded`).
+3. **Sélection robuste (`findSafeViewIndex`) & Pipeline natif** : L'indice dans `threadTree` est validé par concordance stricte `(messageKey, folder.URI)` (avec seconde passe après expansion d'un fil replié pour éviter les décalages d'indices sur TB 128/140 ESR). Si la ligne cible est déjà sélectionnée avec un visualiseur désynchronisé (`wasAlreadySelected`), `messagePane.displayMessage()` est déclenché explicitement.
+4. **Watchdog d'intégrité `about:message` (`monitorMessageDisplay`)** : Actif sur tous les chemins (3-pane nominal, repli filtre rapide et onglet message), il vérifie en continu l'invariant 5 points (`gMessageURI`, `msgLoaded === true`, `#msgHeaderView` déplié avec `currentHeaderData` peuplé, `currentURI` du visualiseur interne distincte de `about:blank` et de l'ancien message, et `messageBrowser.hidden === false`). Grâce à `webProgress.isLoadingDocument` (immunisé contre `window.msgLoading` figé dans TB 140 ESR), il n'interrompt jamais un téléchargement IMAP en cours (borne `5000 ms`) et déclenche jusqu'à 2 réparations ciblées (`messagePane.displayMessage` / `ReloadMessage`) dès `allMessagesLoaded` ou aux sondes temporisées (`650 ms` / `1500 ms`) en cas de blocage silencieux. Tous les écouteurs et minuteries (`Timer.sys.mjs`) sont purgés automatiquement au changement d'onglet et dans `onShutdown`.
 
 ### Zéro scintillement & DOM Patching in-place
 

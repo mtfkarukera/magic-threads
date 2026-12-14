@@ -15,6 +15,48 @@
  * Toutes les chaînes d'interface passent par le paramètre `labels` (i18n).
  */
 
+/* exported magicThreadsWindow */
+var magicThreadsWindow = (() => {
+  "use strict";
+
+  // Isolation stricte : tous les scripts experiment_apis partagent le même global Gecko
+  const { setTimeout, clearTimeout } = ChromeUtils.importESModule(
+    "resource://gre/modules/Timer.sys.mjs"
+  );
+
+// Délais et bornes de l'orchestration inter-dossiers et du watchdog d'intégrité
+const FOLDER_SWITCH_TIMEOUT_MS = 1500;
+const FOLDER_LOAD_SETTLE_MS = 450;
+const ABOUT_BLANK_COMMIT_DELAY_MS = 35;
+const WATCHDOG_FIRST_CHECK_MS = 650;
+const WATCHDOG_SECOND_CHECK_MS = 1500;
+const WATCHDOG_MAX_LOADING_MS = 5000;
+const WATCHDOG_LOADING_POLL_MS = 500;
+const WATCHDOG_MAX_REPAIRS = 2;
+const POST_ALL_LOADED_CHECK_MS = 50;
+const NS_MSG_VIEW_INDEX_NONE = 0xffffffff;
+
+// Registres globaux de timers et nettoyages par onglet (purgés dans onShutdown)
+const activeWindowTimers = new Set();
+const activeNavigationCleanups = new Map();
+const tabNavigationTokens = new Map();
+
+function safeSetTimeout(callback, ms) {
+  let timerId = setTimeout(() => {
+    activeWindowTimers.delete(timerId);
+    callback();
+  }, ms);
+  activeWindowTimers.add(timerId);
+  return timerId;
+}
+
+function safeClearTimeout(timerId) {
+  if (timerId) {
+    clearTimeout(timerId);
+    activeWindowTimers.delete(timerId);
+  }
+}
+
 // Bornes de redimensionnement du panneau
 const BOTTOM_MIN_HEIGHT = 44;
 const BOTTOM_MAX_HEIGHT = 600;
@@ -903,8 +945,7 @@ function attachResizeBehavior(handle, axis, shadowRoot, sidebarPosition) {
   });
 }
 
-/* exported magicThreadsWindow */
-var magicThreadsWindow = class extends ExtensionCommon.ExtensionAPI {
+return class extends ExtensionCommon.ExtensionAPI {
   getAPI(context) {
     let itemClickFire = null;
     let confirmManualLinkFire = null;
@@ -1934,64 +1975,616 @@ var magicThreadsWindow = class extends ExtensionCommon.ExtensionAPI {
     }
 
     // =================================================================
-    // Navigation directe intra-onglet & Fallback 3-pane
+    // Navigation directe intra-onglet, synchronisation inter-dossiers & Watchdog
     // =================================================================
 
-    function ensureHeaderPaneVisible(targetWin) {
-      if (!targetWin) return;
-      try {
-        let checkAndRestore = () => {
+    function beginTabNavigation(tabId) {
+      let previousCleanup = activeNavigationCleanups.get(tabId);
+      if (typeof previousCleanup === "function") {
+        activeNavigationCleanups.delete(tabId);
+        try {
+          previousCleanup();
+        } catch (e) {
+          // Ignorer les erreurs de nettoyage d'une navigation annulée
+        }
+      }
+
+      let token = (tabNavigationTokens.get(tabId) || 0) + 1;
+      tabNavigationTokens.set(tabId, token);
+
+      let cleanups = [];
+      let finished = false;
+
+      let finish = () => {
+        if (finished) return;
+        finished = true;
+        if (activeNavigationCleanups.get(tabId) === finish) {
+          activeNavigationCleanups.delete(tabId);
+        }
+        while (cleanups.length > 0) {
+          let fn = cleanups.pop();
           try {
-            let doc = targetWin.document;
-            if (!doc) return;
-            let hdrView = doc.getElementById("msgHeaderView");
-            if (hdrView && hdrView.collapsed) {
-              hdrView.collapsed = false;
-              hdrView.removeAttribute("collapsed");
-              if (typeof targetWin.ShowMessageHeaderPane === "function") {
-                targetWin.ShowMessageHeaderPane();
-              }
-            }
+            fn();
           } catch (e) {
-            // Ignorer les erreurs d'accès DOM transitoires
+            // Ignorer les erreurs de retrait d'écouteurs sur onglet fermé
+          }
+        }
+      };
+
+      activeNavigationCleanups.set(tabId, finish);
+
+      return {
+        token,
+        isCurrent() {
+          return !finished && tabNavigationTokens.get(tabId) === token;
+        },
+        addCleanup(fn) {
+          if (typeof fn !== "function") return;
+          if (finished) {
+            try {
+              fn();
+            } catch (e) {
+              // Ignorer
+            }
+            return;
+          }
+          cleanups.push(fn);
+        },
+        finish
+      };
+    }
+
+    function getInnerMessageBrowser(msgWin) {
+      if (!msgWin) return null;
+      try {
+        if (typeof msgWin.getMessagePaneBrowser === "function") {
+          return msgWin.getMessagePaneBrowser();
+        }
+        return msgWin.document?.getElementById("messagepane") || null;
+      } catch (e) {
+        return null;
+      }
+    }
+
+    async function switchToFolderAndSettle(contentWin, targetFolder, navGuard) {
+      let targetURI = targetFolder?.URI;
+      if (!targetURI || contentWin.gFolder?.URI === targetURI) {
+        return {
+          switched: false,
+          aborted: false,
+          allLoaded: Boolean(
+            contentWin.dbViewWrapperListener?.allMessagesLoaded &&
+            !contentWin.gViewWrapper?.isFolderLoading?.()
+          )
+        };
+      }
+
+      // Effacer la sélection mémorisée du dossier cible (compatibilité TB 128 et TB 140+)
+      try {
+        if (typeof contentWin.threadPane?.forgetSavedSelection === "function") {
+          contentWin.threadPane.forgetSavedSelection(targetURI);
+        } else if (typeof contentWin.threadPane?.forgetSelection === "function") {
+          contentWin.threadPane.forgetSelection(targetURI);
+        }
+      } catch (e) {
+        // Ignorer si l'API de sélection sauvegardée est indisponible
+      }
+
+      // Résoudre la ligne cible dans le mode de dossier actif (avec repli sur tous les modes)
+      let row = null;
+      if (contentWin.folderPane?.getRowForFolder) {
+        let curFolderMode = contentWin.folderTree?.selectedRow?.modeName;
+        row = contentWin.folderPane.getRowForFolder(targetFolder, curFolderMode);
+        if (!row) {
+          row = contentWin.folderPane.getRowForFolder(targetFolder);
+        }
+      }
+
+      let allLoadedFlag = false;
+      let onSettleSignal = null;
+      let allLoadedListener = () => {
+        allLoadedFlag = true;
+        if (typeof onSettleSignal === "function") {
+          onSettleSignal();
+        }
+      };
+
+      let switchTimerId = null;
+      let settleTimerId = null;
+      let folderChangedListener = null;
+
+      let cleanupSwitchPhase = () => {
+        safeClearTimeout(switchTimerId);
+        switchTimerId = null;
+        safeClearTimeout(settleTimerId);
+        settleTimerId = null;
+        onSettleSignal = null;
+        if (folderChangedListener) {
+          try {
+            contentWin.removeEventListener("folderURIChanged", folderChangedListener);
+          } catch (e) {
+            // Ignorer
+          }
+          folderChangedListener = null;
+        }
+        try {
+          contentWin.removeEventListener("allMessagesLoaded", allLoadedListener);
+        } catch (e) {
+          // Ignorer
+        }
+      };
+
+      navGuard.addCleanup(cleanupSwitchPhase);
+
+      try {
+        contentWin.addEventListener("allMessagesLoaded", allLoadedListener);
+      } catch (e) {
+        // Ignorer
+      }
+
+      let folderSwitchPromise = new Promise((resolve) => {
+        let settled = false;
+        let finishSwitch = () => {
+          if (settled) return;
+          settled = true;
+          safeClearTimeout(switchTimerId);
+          switchTimerId = null;
+          if (folderChangedListener) {
+            try {
+              contentWin.removeEventListener("folderURIChanged", folderChangedListener);
+            } catch (e) {
+              // Ignorer
+            }
+            folderChangedListener = null;
+          }
+          resolve();
+        };
+
+        folderChangedListener = (event) => {
+          if (!navGuard.isCurrent() || event?.detail === targetURI || contentWin.gFolder?.URI === targetURI) {
+            finishSwitch();
           }
         };
-        // Vérification immédiate
-        checkAndRestore();
-        // Filet de sécurité sur l'événement MsgLoaded (fin du chargement d'about:message)
-        if (typeof targetWin.addEventListener === "function") {
-          targetWin.addEventListener("MsgLoaded", checkAndRestore, { once: true });
+
+        try {
+          contentWin.addEventListener("folderURIChanged", folderChangedListener);
+        } catch (e) {
+          finishSwitch();
+          return;
+        }
+
+        switchTimerId = safeSetTimeout(finishSwitch, FOLDER_SWITCH_TIMEOUT_MS);
+      });
+
+      // Déclencher la bascule de dossier
+      let triggered = false;
+      try {
+        if (row && contentWin.folderTree?.updateSelection) {
+          contentWin.ensureFolderTreeRowIsVisible?.(row);
+          contentWin.folderTree.updateSelection(row);
+          triggered = true;
+        } else if (typeof contentWin.displayFolder === "function") {
+          contentWin.displayFolder(targetURI);
+          triggered = true;
+        }
+      } catch (e) {
+        console.warn("Magic Threads: folder switch error:", e);
+      }
+
+      if (!triggered) {
+        cleanupSwitchPhase();
+        return { switched: false, aborted: false, allLoaded: false };
+      }
+
+      await folderSwitchPromise;
+
+      if (!navGuard.isCurrent()) {
+        cleanupSwitchPhase();
+        return { switched: true, aborted: true, allLoaded: false };
+      }
+
+      // Empêcher le défilement automatique vers un nouveau message lors de l'updateFolder
+      if (contentWin.threadPane) {
+        contentWin.threadPane.scrollToNewMessage = false;
+      }
+
+      // Laisser le temps à about:blank de commiter et à la synchro IMAP initiale de se stabiliser
+      let alreadyLoaded = allLoadedFlag || Boolean(
+        contentWin.dbViewWrapperListener?.allMessagesLoaded &&
+        !contentWin.gViewWrapper?.isFolderLoading?.()
+      );
+
+      await new Promise((resolve) => {
+        let done = false;
+        let resolveOnce = () => {
+          if (done) return;
+          done = true;
+          safeClearTimeout(settleTimerId);
+          settleTimerId = null;
+          onSettleSignal = null;
+          resolve();
+        };
+
+        if (alreadyLoaded) {
+          settleTimerId = safeSetTimeout(resolveOnce, ABOUT_BLANK_COMMIT_DELAY_MS);
+        } else {
+          onSettleSignal = resolveOnce;
+          settleTimerId = safeSetTimeout(resolveOnce, FOLDER_LOAD_SETTLE_MS);
+        }
+      });
+
+      let finalAllLoaded = allLoadedFlag || Boolean(
+        contentWin.dbViewWrapperListener?.allMessagesLoaded &&
+        !contentWin.gViewWrapper?.isFolderLoading?.()
+      );
+
+      cleanupSwitchPhase();
+      return {
+        switched: true,
+        aborted: !navGuard.isCurrent(),
+        allLoaded: finalAllLoaded
+      };
+    }
+
+    function findSafeViewIndex(contentWin, msgHdr) {
+      if (!contentWin || !msgHdr) return -1;
+
+      let queryIndex = () => {
+        try {
+          if (typeof contentWin.gViewWrapper?.getViewIndexForMsgHdr === "function") {
+            return contentWin.gViewWrapper.getViewIndexForMsgHdr(msgHdr);
+          }
+          if (contentWin.gDBView && typeof contentWin.gDBView.findIndexOfMsgHdr === "function") {
+            return contentWin.gDBView.findIndexOfMsgHdr(msgHdr, true);
+          }
+        } catch (e) {
+          // Vue non prête
+        }
+        return -1;
+      };
+
+      let isValidIndexForHdr = (idx) => {
+        if (typeof idx !== "number" || idx < 0 || idx === NS_MSG_VIEW_INDEX_NONE) {
+          return false;
+        }
+        let dbView = contentWin.gDBView || contentWin.gViewWrapper?.dbView;
+        if (!dbView || typeof dbView.getMsgHdrAt !== "function") {
+          return true;
+        }
+        try {
+          let candidateHdr = dbView.getMsgHdrAt(idx);
+          if (!candidateHdr) return false;
+          return (
+            candidateHdr.messageKey === msgHdr.messageKey &&
+            candidateHdr.folder?.URI === msgHdr.folder?.URI
+          );
+        } catch (e) {
+          return false;
+        }
+      };
+
+      let idx = queryIndex();
+      if (isValidIndexForHdr(idx)) {
+        return idx;
+      }
+
+      // Seconde interrogation après dépliement éventuel d'un fil replié (protection Bug 1953713)
+      if (typeof idx === "number" && idx >= 0 && idx !== NS_MSG_VIEW_INDEX_NONE) {
+        idx = queryIndex();
+        if (isValidIndexForHdr(idx)) {
+          return idx;
+        }
+      }
+
+      return -1;
+    }
+
+    function monitorMessageDisplay({
+      contentWin,
+      msgWin,
+      msgBrowser,
+      multiBrowser,
+      messagePane,
+      msgURI,
+      prevState,
+      navGuard,
+      is3Pane,
+      folderStillLoading
+    }) {
+      if (!msgWin || !navGuard.isCurrent()) {
+        navGuard.finish();
+        return;
+      }
+
+      let startedAt = Date.now();
+      let repairCount = 0;
+      let probeTimerId = null;
+      let postLoadTimerId = null;
+
+      let inspectDisplayState = () => {
+        let uriMatches = msgWin.gMessageURI === msgURI;
+        let isLoaded = msgWin.msgLoaded === true;
+        let doc = msgWin.document;
+        let hdrView = doc?.getElementById("msgHeaderView") || null;
+        let headerVisible = Boolean(
+          hdrView &&
+          !hdrView.collapsed &&
+          !hdrView.hasAttribute("collapsed")
+        );
+        let hasHeaders = Boolean(
+          msgWin.currentHeaderData &&
+          Object.keys(msgWin.currentHeaderData).length > 0
+        );
+        let innerBrowser = getInnerMessageBrowser(msgWin);
+        let currentSpec = innerBrowser?.currentURI?.spec || "";
+        let expectingDifferentBody = Boolean(
+          prevState.msgURI &&
+          prevState.msgURI !== msgURI &&
+          prevState.paneSpec &&
+          prevState.paneSpec !== "about:blank"
+        );
+        let bodyStale = (
+          !currentSpec ||
+          currentSpec === "about:blank" ||
+          (expectingDifferentBody && currentSpec === prevState.paneSpec)
+        );
+        let browserVisible = !is3Pane || Boolean(msgBrowser && !msgBrowser.hidden);
+        let isActivelyLoading = Boolean(innerBrowser?.webProgress?.isLoadingDocument);
+
+        return {
+          uriMatches,
+          isLoaded,
+          hdrView,
+          headerVisible,
+          hasHeaders,
+          bodyStale,
+          browserVisible,
+          isActivelyLoading,
+          isHealthy: uriMatches && isLoaded && headerVisible && hasHeaders && browserVisible && !bodyStale
+        };
+      };
+
+      let restoreVisibilityOnly = (hdrView) => {
+        try {
+          if (hdrView && (hdrView.collapsed || hdrView.hasAttribute("collapsed"))) {
+            hdrView.collapsed = false;
+            hdrView.removeAttribute("collapsed");
+            if (typeof msgWin.ShowMessageHeaderPane === "function") {
+              msgWin.ShowMessageHeaderPane();
+            }
+          }
+          if (is3Pane) {
+            if (messagePane) {
+              if (messagePane.hidden) {
+                messagePane.hidden = false;
+                messagePane.removeAttribute("hidden");
+              }
+              if (messagePane.collapsed) {
+                messagePane.collapsed = false;
+                messagePane.removeAttribute("collapsed");
+              }
+            }
+            if (msgBrowser) {
+              msgBrowser.hidden = false;
+              msgBrowser.removeAttribute("hidden");
+              msgBrowser.style.display = "";
+            }
+            if (multiBrowser) {
+              multiBrowser.hidden = true;
+              multiBrowser.setAttribute("hidden", "true");
+            }
+          }
+        } catch (e) {
+          // Ignorer les erreurs d'accès DOM transitoires
+        }
+      };
+
+      let scheduleProbe = (delayMs) => {
+        safeClearTimeout(probeTimerId);
+        probeTimerId = safeSetTimeout(() => {
+          probeTimerId = null;
+          runCheck();
+        }, delayMs);
+      };
+
+      let triggerRepair = () => {
+        if (!navGuard.isCurrent() || repairCount >= WATCHDOG_MAX_REPAIRS) {
+          return false;
+        }
+        repairCount++;
+        try {
+          if (is3Pane) {
+            restoreVisibilityOnly(null);
+            if (messagePane && typeof messagePane.displayMessage === "function") {
+              messagePane.displayMessage(msgURI);
+            } else if (typeof msgWin.displayMessage === "function") {
+              msgWin.displayMessage(msgURI, contentWin.gViewWrapper);
+            }
+          } else if (msgWin.gMessageURI === msgURI && typeof msgWin.ReloadMessage === "function") {
+            msgWin.ReloadMessage();
+          } else if (typeof msgWin.displayMessage === "function") {
+            msgWin.displayMessage(msgURI);
+          }
+        } catch (e) {
+          console.warn("Magic Threads: watchdog repair failed:", e);
+        }
+        scheduleProbe(WATCHDOG_SECOND_CHECK_MS);
+        return true;
+      };
+
+      function runCheck() {
+        if (!navGuard.isCurrent()) return;
+
+        let state = inspectDisplayState();
+        // Si l'utilisateur a déjà basculé manuellement sur un autre message natif, céder la main
+        if (!state.uriMatches && msgWin.gMessageURI && msgWin.gMessageURI !== prevState.msgURI) {
+          navGuard.finish();
+          return;
+        }
+
+        if (state.isHealthy) {
+          navGuard.finish();
+          return;
+        }
+
+        if (state.uriMatches && state.isLoaded && state.hasHeaders && !state.bodyStale) {
+          restoreVisibilityOnly(state.hdrView);
+          navGuard.finish();
+          return;
+        }
+
+        // Ne jamais interrompre un téléchargement IMAP légitime en cours (webProgress.isLoadingDocument)
+        if (state.isActivelyLoading) {
+          if (Date.now() - startedAt < WATCHDOG_MAX_LOADING_MS) {
+            scheduleProbe(WATCHDOG_LOADING_POLL_MS);
+          } else {
+            navGuard.finish();
+          }
+          return;
+        }
+
+        if (!triggerRepair()) {
+          navGuard.finish();
+        }
+      }
+
+      let onMsgLoaded = () => {
+        if (!navGuard.isCurrent()) return;
+        let state = inspectDisplayState();
+        if (!state.uriMatches) {
+          if (msgWin.gMessageURI && msgWin.gMessageURI !== prevState.msgURI) {
+            navGuard.finish();
+          }
+          return;
+        }
+
+        if (state.isHealthy) {
+          navGuard.finish();
+          return;
+        }
+
+        if (state.isLoaded && state.hasHeaders && !state.bodyStale) {
+          restoreVisibilityOnly(state.hdrView);
+          navGuard.finish();
+          return;
+        }
+
+        triggerRepair();
+      };
+
+      let allMessagesLoadedHandler = null;
+      if (is3Pane && folderStillLoading && contentWin) {
+        allMessagesLoadedHandler = () => {
+          try {
+            contentWin.removeEventListener("allMessagesLoaded", allMessagesLoadedHandler);
+          } catch (e) {
+            // Ignorer
+          }
+          allMessagesLoadedHandler = null;
+          if (!navGuard.isCurrent()) return;
+
+          safeClearTimeout(postLoadTimerId);
+          postLoadTimerId = safeSetTimeout(() => {
+            postLoadTimerId = null;
+            if (!navGuard.isCurrent()) return;
+            let state = inspectDisplayState();
+            if (state.isHealthy) {
+              navGuard.finish();
+              return;
+            }
+            if (state.uriMatches && state.isLoaded && state.hasHeaders && !state.bodyStale) {
+              restoreVisibilityOnly(state.hdrView);
+              navGuard.finish();
+              return;
+            }
+            if (!state.isActivelyLoading) {
+              triggerRepair();
+            }
+          }, POST_ALL_LOADED_CHECK_MS);
+        };
+      }
+
+      navGuard.addCleanup(() => {
+        safeClearTimeout(probeTimerId);
+        probeTimerId = null;
+        safeClearTimeout(postLoadTimerId);
+        postLoadTimerId = null;
+        try {
+          msgWin.removeEventListener("MsgLoaded", onMsgLoaded);
+        } catch (e) {
+          // Ignorer
+        }
+        if (allMessagesLoadedHandler && contentWin) {
+          try {
+            contentWin.removeEventListener("allMessagesLoaded", allMessagesLoadedHandler);
+          } catch (e) {
+            // Ignorer
+          }
+          allMessagesLoadedHandler = null;
+        }
+      });
+
+      try {
+        msgWin.addEventListener("MsgLoaded", onMsgLoaded);
+        if (allMessagesLoadedHandler && contentWin) {
+          contentWin.addEventListener("allMessagesLoaded", allMessagesLoadedHandler);
         }
       } catch (e) {
         // Ignorer
       }
+
+      scheduleProbe(WATCHDOG_FIRST_CHECK_MS);
     }
 
-    function displayMessageInTab(tabId, messageId) {
+    async function navigateInTab(tabId, messageId) {
+      let navGuard = beginTabNavigation(tabId);
       try {
         let tabInfo = getTabInfo(tabId);
-        if (!tabInfo) return false;
+        if (!tabInfo) {
+          navGuard.finish();
+          return { ok: false, usedDirectDisplay: false, aborted: false };
+        }
 
         let msgHdr = context.extension.messageManager.get(messageId);
         if (!msgHdr) {
           console.warn("Magic Threads: message not found:", messageId);
-          return false;
+          navGuard.finish();
+          return { ok: false, usedDirectDisplay: false, aborted: false };
         }
 
         let msgURI = msgHdr.folder?.getUriForMsg(msgHdr);
         if (!msgURI) {
           console.warn("Magic Threads: invalid message URI for messageId:", messageId);
-          return false;
+          navGuard.finish();
+          return { ok: false, usedDirectDisplay: false, aborted: false };
         }
 
         let contentWin = tabInfo.contentWin;
-        if (!contentWin) return false;
+        if (!contentWin) {
+          navGuard.finish();
+          return { ok: false, usedDirectDisplay: false, aborted: false };
+        }
 
         // Cas 1 : Onglet de message (about:message directement hébergé dans chromeBrowser)
         if (typeof contentWin.displayMessage === "function") {
+          let prevState = {
+            msgURI: contentWin.gMessageURI || "",
+            paneSpec: getInnerMessageBrowser(contentWin)?.currentURI?.spec || ""
+          };
           contentWin.displayMessage(msgURI);
-          ensureHeaderPaneVisible(contentWin);
-          return true;
+          monitorMessageDisplay({
+            contentWin,
+            msgWin: contentWin,
+            msgBrowser: null,
+            multiBrowser: null,
+            messagePane: null,
+            msgURI,
+            prevState,
+            navGuard,
+            is3Pane: false,
+            folderStillLoading: false
+          });
+          return { ok: true, usedDirectDisplay: false, aborted: false };
         }
 
         // Cas 2 : Vue 3-pane (about:3pane.xhtml héberge le visualiseur <browser id="messageBrowser">)
@@ -2000,103 +2593,124 @@ var magicThreadsWindow = class extends ExtensionCommon.ExtensionAPI {
           let messagePane = contentDoc.getElementById("messagePane") || contentWin.messagePane;
           let msgBrowser = contentDoc.getElementById("messageBrowser");
           let multiBrowser = contentDoc.getElementById("multiMessageBrowser");
+          let msgWin = msgBrowser?.contentWindow || null;
 
-          // Synchronisation préalable du dossier si nécessaire
-          let currentFolderURI = contentWin.gFolder?.URI;
-          let targetFolderURI = msgHdr.folder?.URI;
-          if (targetFolderURI && currentFolderURI !== targetFolderURI) {
-            try {
-              contentWin.threadPane?.forgetSavedSelection?.(targetFolderURI);
-              contentWin.displayFolder?.(targetFolderURI);
-            } catch (e) {
-              // Ignorer si displayFolder échoue
-            }
+          // Mémoriser l'état précédent AVANT toute bascule de dossier (clearAll)
+          let prevState = {
+            msgURI: msgWin?.gMessageURI || "",
+            paneSpec: getInnerMessageBrowser(msgWin)?.currentURI?.spec || ""
+          };
+
+          // Orchestrer le changement de dossier et attendre la stabilisation initiale
+          let folderRes = await switchToFolderAndSettle(contentWin, msgHdr.folder, navGuard);
+          if (folderRes.aborted || !navGuard.isCurrent()) {
+            navGuard.finish();
+            return { ok: false, usedDirectDisplay: false, aborted: true };
           }
 
-          // Empêcher les réceptions asynchrones IMAP de déplacer le scroll ou la sélection
           if (contentWin.threadPane) {
             contentWin.threadPane.scrollToNewMessage = false;
           }
 
-          // Priorité au pipeline natif threadTree si le message est présent dans la vue active
-          let viewIndex;
-          try {
-            if (typeof contentWin.gViewWrapper?.getViewIndexForMsgHdr === "function") {
-              viewIndex = contentWin.gViewWrapper.getViewIndexForMsgHdr(msgHdr);
-            } else if (contentWin.gDBView && typeof contentWin.gDBView.findIndexOfMsgHdr === "function") {
-              viewIndex = contentWin.gDBView.findIndexOfMsgHdr(msgHdr, true);
-            }
-          } catch (e) {
-            // Vue non prête ou erreur
-          }
+          let viewIndex = findSafeViewIndex(contentWin, msgHdr);
+          let usedDirectDisplay = false;
+          let displayed = false;
 
-          if (viewIndex !== undefined && viewIndex !== -1 && viewIndex !== 0xffffffff && contentWin.threadTree) {
+          if (viewIndex !== -1 && contentWin.threadTree) {
             try {
+              let wasAlreadySelected = (
+                contentWin.threadTree.selectedIndex === viewIndex &&
+                contentWin.threadTree.selectedIndices?.length === 1
+              );
               contentWin.threadTree.selectedIndex = viewIndex;
               contentWin.threadTree.scrollToIndex(viewIndex, true);
-              ensureHeaderPaneVisible(msgBrowser?.contentWindow);
-              return true;
+
+              // Si la ligne était déjà sélectionnée, tree-view supprime l'événement select : forcer l'affichage si nécessaire
+              if (wasAlreadySelected && (msgWin?.gMessageURI !== msgURI || !msgWin?.msgLoaded)) {
+                if (messagePane && typeof messagePane.displayMessage === "function") {
+                  messagePane.displayMessage(msgURI);
+                } else if (msgWin && typeof msgWin.displayMessage === "function") {
+                  msgWin.displayMessage(msgURI, contentWin.gViewWrapper);
+                }
+              }
+              displayed = true;
             } catch (e) {
               console.warn("Magic Threads: threadTree selection failed:", e);
             }
           }
 
-          // Message masqué par un filtre rapide actif : affichage direct dans messagePane
-          // S'assurer que le conteneur messagePane n'est ni masqué ni replié
-          if (messagePane) {
-            if (messagePane.hidden) {
-              messagePane.hidden = false;
-              messagePane.removeAttribute("hidden");
+          // Repli si le message est masqué par un filtre rapide actif (Quick Filter préservé)
+          if (!displayed) {
+            if (messagePane) {
+              if (messagePane.hidden) {
+                messagePane.hidden = false;
+                messagePane.removeAttribute("hidden");
+              }
+              if (messagePane.collapsed) {
+                messagePane.collapsed = false;
+                messagePane.removeAttribute("collapsed");
+              }
             }
-            if (messagePane.collapsed) {
-              messagePane.collapsed = false;
-              messagePane.removeAttribute("collapsed");
+
+            if (messagePane && typeof messagePane.displayMessage === "function") {
+              try {
+                messagePane.displayMessage(msgURI);
+                displayed = true;
+              } catch (e) {
+                console.warn("Magic Threads: messagePane.displayMessage failed:", e);
+              }
+            }
+
+            if (!displayed && msgWin && typeof msgWin.displayMessage === "function") {
+              try {
+                msgWin.displayMessage(msgURI, contentWin.gViewWrapper);
+                displayed = true;
+              } catch (e) {
+                console.warn("Magic Threads: msgBrowser.contentWindow.displayMessage failed:", e);
+              }
+            }
+
+            if (msgBrowser) {
+              msgBrowser.hidden = false;
+              msgBrowser.removeAttribute("hidden");
+              msgBrowser.style.display = "";
+            }
+            if (multiBrowser) {
+              multiBrowser.hidden = true;
+              multiBrowser.setAttribute("hidden", "true");
+            }
+            if (displayed) {
+              usedDirectDisplay = true;
             }
           }
 
-          // 1. Tenter via le composant de haut niveau <message-pane> de Thunderbird 128+
-          // Note : messagePane.displayMessage(msgURI) passe proprement contentWin.gViewWrapper à aboutMessage
-          let displayed = false;
-          if (messagePane && typeof messagePane.displayMessage === "function") {
-            try {
-              messagePane.displayMessage(msgURI);
-              displayed = true;
-            } catch (e) {
-              console.warn("Magic Threads: messagePane.displayMessage failed:", e);
-            }
+          if (displayed) {
+            monitorMessageDisplay({
+              contentWin,
+              msgWin: msgBrowser?.contentWindow || msgWin,
+              msgBrowser,
+              multiBrowser,
+              messagePane,
+              msgURI,
+              prevState,
+              navGuard,
+              is3Pane: true,
+              folderStillLoading: !folderRes.allLoaded
+            });
+          } else {
+            navGuard.finish();
           }
 
-          // 2. Si messagePane.displayMessage n'est pas disponible, appeler directement displayMessage
-          // EN TRANSMETTANT TOUJOURS contentWin.gViewWrapper pour ne pas détruire le contexte d'en-têtes
-          if (!displayed && msgBrowser && msgBrowser.contentWindow && typeof msgBrowser.contentWindow.displayMessage === "function") {
-            try {
-              msgBrowser.contentWindow.displayMessage(msgURI, contentWin.gViewWrapper);
-              displayed = true;
-            } catch (e) {
-              console.warn("Magic Threads: msgBrowser.contentWindow.displayMessage failed:", e);
-            }
-          }
-
-          // 3. Restaurer la visibilité du visualiseur et masquer la multi-sélection
-          if (msgBrowser) {
-            msgBrowser.hidden = false;
-            msgBrowser.removeAttribute("hidden");
-            msgBrowser.style.display = "";
-            ensureHeaderPaneVisible(msgBrowser.contentWindow);
-          }
-          if (multiBrowser) {
-            multiBrowser.hidden = true;
-            multiBrowser.setAttribute("hidden", "true");
-          }
-
-          return displayed;
+          return { ok: displayed, usedDirectDisplay, aborted: false };
         }
 
         console.warn("Magic Threads: displayMessage not available for tabId:", tabId);
-        return false;
+        navGuard.finish();
+        return { ok: false, usedDirectDisplay: false, aborted: false };
       } catch (e) {
-        console.error("Magic Threads: displayMessageInTab error:", e);
-        return false;
+        console.error("Magic Threads: navigateInTab error:", e);
+        navGuard.finish();
+        return { ok: false, usedDirectDisplay: false, aborted: false };
       }
     }
 
@@ -2177,11 +2791,17 @@ var magicThreadsWindow = class extends ExtensionCommon.ExtensionAPI {
         },
 
         async displayMessageDirectly(tabId, messageId) {
-          return displayMessageInTab(tabId, messageId);
+          let res = await navigateInTab(tabId, messageId);
+          return Boolean(res?.ok);
         },
 
         async navigateMessageTab(tabId, messageId) {
-          return displayMessageInTab(tabId, messageId);
+          let res = await navigateInTab(tabId, messageId);
+          return Boolean(res?.ok);
+        },
+
+        async navigateToMessage(tabId, messageId) {
+          return navigateInTab(tabId, messageId);
         },
 
         onBannerItemClicked: new ExtensionCommon.EventManager({
@@ -2247,6 +2867,22 @@ var magicThreadsWindow = class extends ExtensionCommon.ExtensionAPI {
    * Supprime tous les conteneurs Magic Threads injectés dans les fenêtres ouvertes.
    */
   onShutdown(isAppShutdown) {
+    // Nettoyer systématiquement les moniteurs de navigation et minuteries actifs
+    for (let cleanup of activeNavigationCleanups.values()) {
+      try {
+        cleanup();
+      } catch (e) {
+        // Ignorer les erreurs lors de l'arrêt ou du déchargement
+      }
+    }
+    activeNavigationCleanups.clear();
+    tabNavigationTokens.clear();
+
+    for (let timerId of activeWindowTimers) {
+      clearTimeout(timerId);
+    }
+    activeWindowTimers.clear();
+
     if (isAppShutdown) return;
     try {
       // Énumérer TOUTES les fenêtres (3-pane ET fenêtres message autonomes mail:messageWindow)
@@ -2292,3 +2928,4 @@ var magicThreadsWindow = class extends ExtensionCommon.ExtensionAPI {
     }
   }
 };
+})();

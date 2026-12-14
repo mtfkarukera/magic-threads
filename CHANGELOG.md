@@ -5,6 +5,17 @@ Toutes les modifications notables de Magic Threads sont documentées dans ce fic
 Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/),
 et ce projet adhère au [Versionnage Sémantique](https://semver.org/lang/fr/).
 
+## [2.10.4] - 2026-12-14
+
+### Corrigé
+- **Remédiation Définitive de la Navigation 3-Pane Inter-Dossiers & Intégrité `about:message` ([background.js](file:///Users/mtfkarukera/Scripts/magic-threads-b/background/background.js), [magicThreadsWindowApi.js](file:///Users/mtfkarukera/Scripts/magic-threads-b/experiment-api/magicThreadsWindowApi.js), [magicThreadsWindowSchema.json](file:///Users/mtfkarukera/Scripts/magic-threads-b/experiment-api/magicThreadsWindowSchema.json))** :
+  - **Orchestration atomique inter-dossiers (`navigateToMessage` & `switchToFolderAndSettle`)** : remplacement du pilotage via `mailTabs.setSelectedMessages()` (qui déclenchait la sélection 0,1 ms après `clearAll()` et entrait en collision avec `about:blank` et `updateFolder()` IMAP) par une bascule orchestrée : effacement rétro-compatible de la sélection mémorisée (`forgetSavedSelection` / `forgetSelection`), écoute synchronisée de `folderURIChanged`, puis stabilisation sur `allMessagesLoaded` bornée à 450 ms (et 35 ms en dossier déjà chargé pour le commit propre d'`about:blank`).
+  - **Watchdog d'intégrité réel d'`about:message` (`monitorMessageDisplay`)** : remplacement d'`ensureHeaderPaneVisible` par un moniteur complet actif sur tous les chemins (navigation 3-pane nominale, fallback Quick Filter et onglet message) vérifiant l'invariant 5 points (`gMessageURI`, `msgLoaded === true`, `#msgHeaderView` visible avec `currentHeaderData` non vide, `currentURI` du visualiseur non figée sur `about:blank` ou l'ancien corps de message, et visibilité de `messageBrowser`).
+  - **Auto-guérison respectueuse des gros mails IMAP** : écoute de `MsgLoaded` et ré-évaluation déterministe à `allMessagesLoaded` (50 ms) avec sondes temporisées (`650 ms` / `1500 ms`, max 2 réparations). Exploite `webProgress.isLoadingDocument` (immunisé contre le bug `window.msgLoading` de Thunderbird 140 ESR) pour ne jamais interrompre un téléchargement IMAP légitime en cours (borne 5 s).
+  - **Résolution d'index sécurisée (`findSafeViewIndex`)** : vérification de concordance `(messageKey, folder.URI)` avec seconde interrogation après expansion de fil replié (protection contre le décalage d'indices Bug 1953713 sur TB 128/140 ESR) et gestion explicite du cas où la ligne cible est déjà sélectionnée (`wasAlreadySelected`).
+  - **Jeton anti-race & cycle de vie propre** : jetons de navigation par onglet (`tabNavigationIds` côté background, `tabNavigationTokens` et `activeNavigationCleanups` côté Experiment API) avec gestion des minuteries via `Timer.sys.mjs` et purge intégrale dans `onShutdown` et `tabs.onRemoved`.
+  - **Isolation IIFE hermétique des Experiment APIs ([glodaApi.js](file:///Users/mtfkarukera/Scripts/magic-threads-b/experiment-api/glodaApi.js), [magicThreadsWindowApi.js](file:///Users/mtfkarukera/Scripts/magic-threads-b/experiment-api/magicThreadsWindowApi.js))** : encapsulation complète des deux modules dans des IIFE dédiées n'exposant que `var convGloda` et `var magicThreadsWindow`, éradiquant toute collision sur le global partagé `ExtensionCommon.LazyAPIManager` (crash `SyntaxError: redeclaration of const setTimeout` et collision de `safeSetTimeout` / `safeClearTimeout`).
+
 ## [2.10.3] - 2026-10-27
 
 ### Modifié
